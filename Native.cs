@@ -95,18 +95,29 @@ internal static class Native
         GetWindowText(h, b, b.Capacity);
         return b.ToString();
     }
+    public static bool Cloaked(nint h) => DwmGetWindowAttribute(h, 14, out int hidden, sizeof(int)) == 0 && hidden != 0;
+    public static bool IsAbove(nint h, nint other)
+    {
+        for (int i = 0; i < 1024 && (other = GetWindow(other, 3)) != 0; i++) if (other == h) return true;
+        return false;
+    }
     public static bool InTaskList(nint h)
     {
         if (!IsWindowVisible(h)) return false;
         int ex = GetWindowLongW(h, -20);
         if ((ex & 0x40000) == 0 && ((ex & (ToolWindow | NoActivate)) != 0 || GetWindow(h, 4) != 0)) return false;
-        if (DwmGetWindowAttribute(h, 14, out int hidden, sizeof(int)) == 0 && hidden != 0) return false;
+        if (Cloaked(h)) return false;
         return Class(h) is not ("Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "Windows.UI.Core.CoreWindow");
     }
     public static void Switch(nint h)
     {
         if (!IsWindow(h)) return;
-        if (GetForegroundWindow() == h && !IsIconic(h)) { ShowWindowAsync(h, 6); return; }
+        if (GetForegroundWindow() == h && !IsIconic(h)) ShowWindowAsync(h, 6); else Activate(h);
+    }
+    // For lists and previews: picking the active window must not minimize it.
+    public static void Activate(nint h)
+    {
+        if (!IsWindow(h)) return;
         if (IsIconic(h)) ShowWindowAsync(h, 9);
         SetForegroundWindow(h);
     }

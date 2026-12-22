@@ -8,9 +8,11 @@ internal sealed partial class FilesWindow
         _read = new CancellationTokenSource();
         var token = _read.Token;
         _debounce.Stop();
-        _filterDelay.Stop();
         _watch?.Dispose();
         _watch = null;
+        // A change on disk only refreshes the list. It must not close an address being typed.
+        if (preserve && !AtHome) { await ReadItems(true, token); return; }
+        _filterDelay.Stop();
         _changing = true;
         _filter.Text = _tab.Filter;
         _changing = false;
@@ -29,24 +31,27 @@ internal sealed partial class FilesWindow
             return;
         }
         _main.Child = _listing;
-        if (!preserve)
-        {
-            _items = [];
-            _list.ItemsSource = null;
-            _empty.Text = "Memuat…";
-            _empty.Visibility = Visibility.Visible;
-            _inspector.Visibility = Visibility.Collapsed;
-            SelectionState();
-            _status.Text = "Memuat folder…";
-        }
+        _items = [];
+        _list.ItemsSource = null;
+        _empty.Text = "Memuat…";
+        _empty.Visibility = Visibility.Visible;
+        _inspector.Visibility = Visibility.Collapsed;
+        SelectionState();
+        _status.Text = "Memuat folder…";
+        await ReadItems(false, token);
+    }
+    private async Task ReadItems(bool preserve, CancellationToken token)
+    {
         try
         {
             string folder = Current;
+            // Watch first, so a change made while the folder is being read is not missed.
+            Watch(folder);
             var files = await Task.Run(() => DiskItem.ReadFolder(folder, _hidden, token), token);
             if (token.IsCancellationRequested) return;
+            if (preserve && _list.ItemsSource != null && files.SequenceEqual(_items)) return;
             _items = files;
             ShowItems(!preserve);
-            Watch(folder);
         }
         catch (OperationCanceledException) { /* A newer tab or navigation owns the list. */ }
         catch (Exception ex) when (Library.DiskError(ex))
@@ -61,18 +66,20 @@ internal sealed partial class FilesWindow
     }
     private void Watch(string folder)
     {
-        if (App.Testing) return;
+        if (App.Testing || !Directory.Exists(folder)) return;
         try
         {
             _watch = new FileSystemWatcher(folder) { NotifyFilter = NotifyFilters.Size | NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.DirectoryName };
             _watch.Created += OnDiskChange; _watch.Deleted += OnDiskChange;
             _watch.Renamed += OnDiskChange; _watch.Changed += OnDiskChange;
-            _watch.Error += (_, e) => App.Log(e.GetException());
+            // Raised when too many changes arrive at once or the folder disappears: read it again.
+            _watch.Error += (sender, e) => { App.Log(e.GetException()); Changed(sender); };
             _watch.EnableRaisingEvents = true;
         }
         catch (Exception ex) when (Library.DiskError(ex) || ex is Win32Exception) { App.Log(ex); }
     }
-    private void OnDiskChange(object sender, FileSystemEventArgs e) => Dispatcher.InvokeAsync(() =>
+    private void OnDiskChange(object sender, FileSystemEventArgs e) => Changed(sender);
+    private void Changed(object sender) => Dispatcher.InvokeAsync(() =>
     {
         if (_watch != sender || _busy) return;
         _debounce.Stop(); _debounce.Start();
@@ -82,6 +89,8 @@ internal sealed partial class FilesWindow
     private void ShowItems(bool animate)
     {
         if (AtHome) return;
+        var viewer = animate ? null : Viewer(_list);
+        double offset = viewer?.VerticalOffset ?? 0;
         var selected = Selection.Select(x => x.FullPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var data = _items.Where(e => e.Name.Contains(_tab.Filter.Trim(), StringComparison.OrdinalIgnoreCase));
         var sorted = data.OrderByDescending(e => e.Folder);
@@ -114,11 +123,21 @@ internal sealed partial class FilesWindow
         _empty.Text = _items.Count == 0 ? "Folder kosong" : "Tidak ada hasil";
         SelectionState();
         UpdateDetails();
+        if (offset > 0) { _list.UpdateLayout(); viewer!.ScrollToVerticalOffset(offset); }
         if (animate)
         {
             if (visible.Count > 0) _list.ScrollIntoView(visible[0]);
             Arrive(_list, 13);
         }
+    }
+    private static ScrollViewer? Viewer(DependencyObject parent)
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if ((child as ScrollViewer ?? Viewer(child)) is { } found) return found;
+        }
+        return null;
     }
     private void SelectionState()
     {
@@ -133,8 +152,8 @@ internal sealed partial class FilesWindow
         bool visible = _inspecting && !AtHome;
         _inspector.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
         if (visible) _details.SetResourceReference(BackgroundProperty, "Tint"); else _details.Background = Brushes.Transparent;
+        FitSidebar();
         if (!visible) { _inspector.Child = null; return; }
-        if (ActualWidth < 1010 && _sideVisible) { _sideVisible = false; _side.Visibility = Visibility.Collapsed; }
         var view = V(Cols("* a", Txt("Detail", 14, "Ink", true), Tool("\uE711", "Tutup panel", ToggleDetails, 26, 12)));
         if (_list.SelectedItem is DiskItem item && _list.SelectedItems.Count == 1)
         {
@@ -256,7 +275,9 @@ internal sealed partial class FilesWindow
             {
                 _down = null;
                 var data = new DataObject(DataFormats.FileDrop, Selection.Select(i => i.FullPath).ToArray());
-                Guard(() => DragDrop.DoDragDrop(_list, data, DragDropEffects.Copy));
+                _dragging = true;
+                try { Guard(() => DragDrop.DoDragDrop(_list, data, DragDropEffects.Copy)); }
+                finally { _dragging = false; }
             }
         };
         _list.DragOver += (_, e) => { e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None; e.Handled = true; };
@@ -264,8 +285,10 @@ internal sealed partial class FilesWindow
         {
             if (e.Data.GetData(DataFormats.FileDrop) is not string[] files) return;
             string target = Hit(e.OriginalSource) is { Folder: true } dest ? dest.FullPath : Current;
-            Guard(() => Operate(files, target, false));
             e.Handled = true;
+            // A short, accidental drag inside the same folder must not duplicate the files.
+            if (_dragging && (files.Contains(target) || files.All(f => string.Equals(Path.GetDirectoryName(f), target, StringComparison.OrdinalIgnoreCase)))) return;
+            Guard(() => Operate(files, target, false));
         };
         PreviewMouseDown += (_, e) =>
         {

@@ -105,6 +105,7 @@ internal static class Checks
                 }
                 panel.Close();
             }
+            await CheckFullScreen();
             var bar = new Taskbar();
             Render(bar.CheckLayout(), 1500, 48, "Taskbar");
             bar.Close();
@@ -134,7 +135,7 @@ internal static class Checks
                     $"Full-size Windows wallpaper: {Themes[index]}");
                 var scene = new SceneView();
                 Render(scene, 1280, 720, Themes[index]);
-                scene.Play(false);
+                scene.Stop();
             }
             Report.Add("OK  All surfaces rendered");
             return 0;
@@ -161,7 +162,43 @@ internal static class Checks
             Key(win);
             Verify(Key('D') == default && Key(win, false) == default && Key('S') == default, "Desktop shortcut and plain typing unchanged");
         }
+        Key(0x5B); Key('L');
+        Verify(state.Route('S', true, false, false, false, false) == default, "Typing works after Win+L hides the key release");
+        Key(0x5B);
+        Verify(Key(0x5B, false) is { MaskStart: true, Open: Destination.Search }, "Win tap still opens Luma after unlocking");
         Verify(state.Route(27, true, true, false, false) is { Block: true, Open: Destination.Search }, "Ctrl+Escape opens Luma");
+    }
+    private static async Task CheckFullScreen()
+    {
+        // A pretend monitor far outside the real ones. Nothing here is visible to the user.
+        var monitor = new Native.Box(-31000, -31000, 900, 600);
+        var work = new Native.Box(-31000, -31000, 900, 560);
+        List<Window> windows = [];
+        async Task<Window> Open(Native.Box box, Window? owner = null)
+        {
+            var w = new Window { WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize, ShowActivated = false, WindowStartupLocation = WindowStartupLocation.Manual, Left = -31000, Top = -31000, Width = 200, Height = 100 };
+            if (owner != null) w.Owner = owner;
+            w.Show();
+            windows.Add(w);
+            Native.SetWindowPos(Native.Handle(w), 0, box.Left, box.Top, box.Width, box.Height, 0x10);
+            await Task.Delay(60);
+            return w;
+        }
+        try
+        {
+            Verify(ScreenState.Scan(monitor, work, false) == default, "Empty monitor is not full screen");
+            var app = await Open(work);
+            Verify(ScreenState.Scan(monitor, work, false) == new ScreenState.Result(false, true), "Maximized app covers the desktop without being full screen");
+            app.Close();
+            app = await Open(monitor);
+            Verify(ScreenState.Scan(monitor, work, false) == new ScreenState.Result(true, true), "Full-screen app detected without focus");
+            var dialog = await Open(new Native.Box(-30800, -30800, 300, 200), app);
+            Verify(ScreenState.Scan(monitor, work, false).Full, "Dialog of a full-screen app keeps the taskbar hidden");
+            dialog.Close();
+            await Open(new Native.Box(-30800, -30800, 300, 200));
+            Verify(ScreenState.Scan(monitor, work, false) == new ScreenState.Result(false, true), "Another window in front brings the taskbar back");
+        }
+        finally { foreach (var w in windows) w.Close(); }
     }
     private static async Task CheckDesktop(Window host)
     {

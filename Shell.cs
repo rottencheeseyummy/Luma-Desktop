@@ -195,7 +195,8 @@ internal static class Sound
             volume.GetMute(out int state);
             return ((int)Math.Round(value * 100), state != 0);
         }
-        catch (COMException) { return null; }
+        // Unplugging a device can surface as several exception types. This also runs on the taskbar timer.
+        catch (Exception e) when (e is COMException or InvalidCastException || Library.DiskError(e)) { return null; }
         finally { Shell.Release(volume); Shell.Release(device); Shell.Release(devices); }
     }
 }

@@ -218,6 +218,17 @@ internal static class UI
         foreach (var row in commands) m.Items.Add(row);
         return m;
     }
+    // Rebuilt on every opening, so labels such as pin and unpin match the current state.
+    public static void LiveMenu(FrameworkElement owner, Func<MenuItem[]> commands)
+    {
+        var menu = Menu(commands());
+        owner.ContextMenu = menu;
+        owner.ContextMenuOpening += (_, _) =>
+        {
+            menu.Items.Clear();
+            foreach (var row in commands()) menu.Items.Add(row);
+        };
+    }
     public static void Pop(ContextMenu menu, FrameworkElement target)
     {
         menu.PlacementTarget = target;

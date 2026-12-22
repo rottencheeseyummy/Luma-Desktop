@@ -10,8 +10,11 @@ internal sealed class WinChords
     private readonly HashSet<int> _consumed = [];
     public readonly record struct Result(bool Block = false, bool MaskStart = false, Destination Open = Destination.None);
 
-    public Result Route(int key, bool down, bool ctrl, bool shift, bool alt)
+    public Result Route(int key, bool down, bool ctrl, bool shift, bool alt, bool held = true)
     {
+        // Win+L and UAC take the key-up to another desktop. Without this reset, plain S, Q or E
+        // would keep opening Luma after unlocking.
+        if (_win != 0 && !held && (down || key is not (0x5B or 0x5C))) { _win = 0; _alone = _mask = false; }
         if (_consumed.Contains(key))
         {
             if (!down) _consumed.Remove(key);
@@ -88,7 +91,8 @@ internal sealed class LumaKeys : IDisposable
         {
             int key = Marshal.ReadInt32(data);
             var result = _chords.Route(key, message is 0x100 or 0x104,
-                GetAsyncKeyState(0x11) < 0, GetAsyncKeyState(0x10) < 0, GetAsyncKeyState(0x12) < 0);
+                GetAsyncKeyState(0x11) < 0, GetAsyncKeyState(0x10) < 0, GetAsyncKeyState(0x12) < 0,
+                GetAsyncKeyState(0x5B) < 0 || GetAsyncKeyState(0x5C) < 0);
             bool masked = result.MaskStart && Native.ReleaseWithoutStart((ushort)key);
             if (result.Open != Destination.None)
                 _ui.InvokeAsync(() => { if (!_stopped && App.Immersive) App.Route(result.Open); }, DispatcherPriority.Input);

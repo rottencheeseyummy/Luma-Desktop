@@ -88,7 +88,10 @@ internal static class WindowsEffects
         if (!File.Exists(Journal)) return;
         try
         {
-            var values = JsonSerializer.Deserialize<Dictionary<string, int>>(File.ReadAllText(Journal)) ?? throw new JsonException();
+            Dictionary<string, int> values = [];
+            // An unreadable backup can never be restored. Keeping it would block this option forever.
+            try { values = JsonSerializer.Deserialize<Dictionary<string, int>>(File.ReadAllText(Journal)) ?? []; }
+            catch (JsonException e) { App.Log(e); }
             using var key = Registry.CurrentUser.OpenSubKey(Personalize, true) ?? throw new IOException("Personalisasi tidak dapat dibuka.");
             foreach (var (name, desired) in Colors)
             {
@@ -99,6 +102,6 @@ internal static class WindowsEffects
             File.Delete(Journal);
             InvalidateColors();
         }
-        catch (Exception e) when (Library.DiskError(e) || e is JsonException) { App.Log(e); }
+        catch (Exception e) when (Library.DiskError(e)) { App.Log(e); }
     }
 }

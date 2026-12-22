@@ -86,19 +86,20 @@ internal sealed class DesktopScene : IDisposable
             Cmd("\uE769", "Jeda Luma", () => Application.Current.Dispatcher.InvokeAsync(App.Pause)));
         return surface;
     }
-    public void Tick(bool covered)
+    public void Tick(bool covered, bool full)
     {
         if (!App.Prefs.Wallpaper || App.Paused) return;
         // At login Explorer can publish its taskbar before the desktop host is ready.
+        // A game that changes the resolution must not make Luma rebuild a wallpaper nobody can see.
         if (_surface == null ? Environment.TickCount64 >= _retryAt :
-            _surface.IsDisposed || !Native.GetClientRect(_parent, out var bounds) || bounds.Width != _width || bounds.Height != _height) Update();
+            _surface.IsDisposed || !Native.GetClientRect(_parent, out var bounds) || (!full && (bounds.Width != _width || bounds.Height != _height))) Update();
         if (_view == null) return;
         _view.Time();
         _view.Play(!covered && Motion && (!Native.GetSystemPowerStatus(out var p) || p.Saver == 0));
     }
     public void Dispose()
     {
-        _view?.Play(false);
+        _view?.Stop();
         _view = null;
         if (_surface is { IsDisposed: false }) _surface.Dispose();
         _surface = null;
@@ -111,7 +112,7 @@ internal sealed class SceneView : Grid
     private readonly TextBlock _date = Txt("", 17, "Ink", true);
     private readonly Canvas _sky = new() { Width = 1600, Height = 900, ClipToBounds = true };
     private readonly Storyboard _motion = new() { RepeatBehavior = RepeatBehavior.Forever };
-    private bool _playing;
+    private bool _playing, _begun;
     public SceneView()
     {
         ClipToBounds = true;
@@ -197,6 +198,14 @@ internal sealed class SceneView : Grid
     {
         if (active == _playing) return;
         _playing = active;
-        if (active) _motion.Begin(this, true); else _motion.Remove(this);
+        // Pausing keeps the sky where it was; removing the storyboard made it jump back.
+        if (!active) _motion.Pause(this);
+        else if (_begun) _motion.Resume(this);
+        else { _begun = true; _motion.Begin(this, true); }
+    }
+    public void Stop()
+    {
+        if (_begun) _motion.Remove(this);
+        _begun = _playing = false;
     }
 }

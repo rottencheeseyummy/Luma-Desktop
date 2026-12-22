@@ -55,7 +55,7 @@ internal sealed partial class FilesWindow : Window
     private FileSystemWatcher? _watch;
     private CancellationTokenSource? _read;
     private int _sort;
-    private bool _descending, _changing, _hidden, _busy, _inspecting;
+    private bool _descending, _changing, _hidden, _busy, _inspecting, _dragging;
     private bool _sideVisible = true;
     private Point? _down;
     private string Current => _tab.Path;
@@ -74,7 +74,8 @@ internal sealed partial class FilesWindow : Window
         WindowChrome.SetWindowChrome(this, new WindowChrome
         {
             CaptionHeight = 48, ResizeBorderThickness = new Thickness(6), CornerRadius = new CornerRadius(10),
-            GlassFrameThickness = new Thickness(0), UseAeroCaptionButtons = false
+            // Zero would clip the window with a GDI region, which flickers when it is maximized or resized.
+            GlassFrameThickness = new Thickness(0, 0, 0, 1), UseAeroCaptionButtons = false
         });
         SourceInitialized += (_, _) => Native.Round(this);
         _maximize = Tool("\uE922", "Maksimalkan", Maximize, 34, 13);
@@ -123,7 +124,7 @@ internal sealed partial class FilesWindow : Window
             frame.Margin = new Thickness(max ? 7 : 0);
             _maximize.Content = Glyph(max ? "\uE923" : "\uE922", 13);
         };
-        SizeChanged += (_, _) => { if (_tab != null) { RenderTabs(); Crumbs(); UpdateDetails(); } };
+        SizeChanged += (_, _) => { if (_tab != null) { RenderTabs(); if (!EditingAddress) Crumbs(); FitSidebar(); } };
         _debounce = Every(260, WatchedChange); _debounce.Stop();
         _filterDelay = Every(110, Filtered); _filterDelay.Stop();
         _filter.TextChanged += (_, _) => { if (!_changing && _tab != null) { _tab.Filter = _filter.Text; _filterDelay.Stop(); _filterDelay.Start(); } };
@@ -134,7 +135,10 @@ internal sealed partial class FilesWindow : Window
         NewTab(start ?? "");
     }
     private void Maximize() => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
-    private void ToggleSidebar() { _sideVisible = !_sideVisible; _side.Visibility = _sideVisible ? Visibility.Visible : Visibility.Collapsed; UpdateDetails(); }
+    private void ToggleSidebar() { _sideVisible = !_sideVisible; FitSidebar(); }
+    // Hidden temporarily while the detail panel needs the room, and back when there is space again.
+    private void FitSidebar() => _side.Visibility = _sideVisible && !(_inspecting && !AtHome && ActualWidth < 1010) ? Visibility.Visible : Visibility.Collapsed;
+    private bool EditingAddress => Keyboard.FocusedElement is TextBox box && _addressArea.IsAncestorOf(box);
     private void ToggleDetails() { _inspecting = !_inspecting; UpdateDetails(); }
     private void ToggleLayout() { App.Prefs.ListView = !App.Prefs.ListView; App.Save(); ShowItems(true); }
     private void NativeFolder() { if (AtHome) Shell.Run("explorer.exe"); else Shell.Run("explorer.exe", "\"" + Current + "\""); }

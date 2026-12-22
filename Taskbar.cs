@@ -9,6 +9,7 @@ internal sealed class Taskbar : Window
     {
         public string Title { get; set; } = "";
         public bool Active { get; set; }
+        public int Order { get; init; }
     }
     private readonly Dictionary<nint, TaskItem> _tasks = [];
     private readonly StackPanel _dock = H();
@@ -28,6 +29,8 @@ internal sealed class Taskbar : Window
     private readonly Button _files;
     private readonly Grid _layout;
     private readonly DispatcherTimer _previewDelay;
+    private readonly DispatcherTimer _settle;
+    private ForegroundWatch? _watch;
     private DispatcherTimer? _pulse;
     private TaskPreview? _preview;
     private TaskItem? _pending;
@@ -41,6 +44,10 @@ internal sealed class Taskbar : Window
     private double _lastWidth;
     private Native.Box _position;
     private bool _trayOpen;
+    private Native.Box _monitor;
+    private long _settleUntil;
+    private bool _full, _queued;
+    private int _created;
     private const int Slot = 46;
     public Taskbar()
     {
@@ -56,6 +63,8 @@ internal sealed class Taskbar : Window
         SourceInitialized += (_, _) => Native.NonActivating(this);
         _previewDelay = Every(390, OpenPreview);
         _previewDelay.Stop();
+        _settle = Every(30, Settle);
+        _settle.Stop();
         _layout = new Grid().Set(Panel.BackgroundProperty, "BarWash");
         var edge = Line().Set(Border.BackgroundProperty, "BarLight");
         edge.VerticalAlignment = VerticalAlignment.Top;
@@ -86,7 +95,8 @@ internal sealed class Taskbar : Window
         island.Padding = new Thickness(5, 0, 5, 0);
         _layout.Children.Add(island);
 
-        var hidden = Tool("\uE70E", App.Immersive ? "Baki sistem" : "Baki sistem • Klik kanan untuk ikon Windows", () => App.Toggle(Page.Tray), 31, 13);
+        var hidden = Tool("\uE70E", "Baki sistem", () => App.Toggle(Page.Tray), 31, 13);
+        hidden.ToolTipOpening += (_, _) => hidden.ToolTip = App.Immersive ? "Baki sistem" : "Baki sistem • Klik kanan untuk ikon Windows";
         hidden.MouseRightButtonUp += (_, e) =>
         {
             e.Handled = true;
@@ -118,7 +128,7 @@ internal sealed class Taskbar : Window
             Cmd("\uE7C4", "Jendela aktif", () => App.Show(Page.Tasks)),
             Cmd("\uE769", "Jeda tampilan", App.Pause, hint: "Ctrl+Alt+L"),
             Cmd("\uE7E8", "Keluar dari Luma", App.Quit, hint: "Ctrl+Alt+Q"));
-        Closed += (_, _) => { _pulse?.Stop(); _previewDelay.Stop(); ClosePreview(); Library.Changed -= Rebuild; };
+        Closed += (_, _) => { _pulse?.Stop(); _settle.Stop(); _watch?.Dispose(); ClosePreview(); Library.Changed -= Rebuild; };
     }
     public static Grid FileMark()
     {
@@ -136,6 +146,35 @@ internal sealed class Taskbar : Window
         Library.Changed += Rebuild;
         Refresh();
         _pulse = Every(240, Refresh);
+        _watch = new ForegroundWatch(() => Queue(true), box => { if (box.Covers(_monitor) != _full) Queue(false); });
+    }
+    private void Queue(bool focus)
+    {
+        if (focus) Settling();
+        if (_queued) return;
+        _queued = true;
+        Dispatcher.InvokeAsync(() => { _queued = false; Refresh(); }, DispatcherPriority.Send);
+    }
+    // Explorer raises its own taskbar a moment after focus changes or a full-screen app exits.
+    private void Settling() { _settleUntil = Environment.TickCount64 + 900; _settle.Start(); }
+    private void Settle()
+    {
+        if (Environment.TickCount64 > _settleUntil) _settle.Stop();
+        else if (IsVisible) Raise(Native.Tray);
+    }
+    // A context menu holds the mouse while it is open and must stay above the bar.
+    private bool Interacting => App.Popup != null || _preview != null || ContextMenu.IsOpen || Mouse.Captured != null;
+    private void Raise(nint tray, bool force = false)
+    {
+        var h = Native.Handle(this);
+        if (force || (!Interacting && Native.IsAbove(tray, h)))
+            Native.SetWindowPos(h, -1, _position.Left, _position.Top, _position.Width, _position.Height, 0x10 | 0x4000);
+    }
+    private void Conceal()
+    {
+        ClosePreview();
+        ContextMenu.IsOpen = false;
+        if (IsVisible) Hide();
     }
     private static void Key(ushort key) { App.Dismiss(); Native.WindowsKey(key); }
     public void Reveal()
@@ -161,32 +200,29 @@ internal sealed class Taskbar : Window
     public void Refresh()
     {
         _ticks++;
-        if (App.Paused || Environment.TickCount64 < _revealUntil) { ClosePreview(); if (IsVisible) Hide(); return; }
+        if (App.Paused || Environment.TickCount64 < _revealUntil) { Conceal(); return; }
         var tray = Native.Tray;
-        if (tray == 0 || !Native.GetWindowRect(tray, out var rect) || rect.Height < 2) { Hide(); return; }
+        if (tray == 0 || !Native.GetWindowRect(tray, out var rect) || rect.Height < 2) { Conceal(); return; }
         var screen = Forms.Screen.FromHandle(tray);
         var b = screen.Bounds;
         var work = screen.WorkingArea;
-        var fg = Native.GetForegroundWindow();
-        Native.GetWindowRect(fg, out var bounds);
-        bool other = fg != tray && fg != 0 && Native.Class(fg) is not ("Progman" or "WorkerW" or "Shell_SecondaryTrayWnd");
-        bool covered = other && bounds.Covers(new Native.Box(work.X, work.Y, work.Width, work.Height));
-        bool full = other && bounds.Covers(new Native.Box(b.X, b.Y, b.Width, b.Height));
-        if (_ticks % 4 == 1)
-        {
-            _autoHide = Native.AutoHide();
-            App.Scene.Tick(covered);
-        }
+        bool check = _ticks % 4 == 1;
+        if (check) _autoHide = Native.AutoHide();
+        _monitor = new Native.Box(b.X, b.Y, b.Width, b.Height);
+        var state = ScreenState.Scan(_monitor, new Native.Box(work.X, work.Y, work.Width, work.Height), _autoHide);
+        _full = state.Full;
+        if (check) App.Scene.Tick(state.Covered, _full);
         if (_autoHide)
         {
             var p = Forms.Cursor.Position;
-            if (App.Popup == null && (p.Y < b.Bottom - (IsVisible ? rect.Height + 3 : 3) || !b.Contains(p))) { Hide(); return; }
+            if (App.Popup == null && !(IsVisible && Interacting) && (p.Y < b.Bottom - (IsVisible ? rect.Height + 3 : 3) || !b.Contains(p))) { Conceal(); return; }
             rect.Top = b.Bottom - rect.Height;
             rect.Bottom = b.Bottom;
         }
-        if ((full && App.Popup == null) || rect.Height > b.Height / 4 || rect.Width < b.Width / 2) { if (IsVisible) Hide(); ClosePreview(); return; }
-        bool changed = !_position.Equals(rect) || !IsVisible || _ticks == 1;
-        if (changed)
+        if ((_full && App.Popup == null) || rect.Height > b.Height / 4 || rect.Width < b.Width / 2) { Conceal(); return; }
+        bool shown = !IsVisible, moved = !_position.Equals(rect);
+        // Rebuilding only after a size change keeps the icons from blinking each time the bar returns.
+        if (moved)
         {
             _position = rect;
             double dpi = Math.Max(1, Native.GetDpiForWindow(tray) / 96d);
@@ -194,14 +230,13 @@ internal sealed class Taskbar : Window
             _layout.LayoutTransform = new ScaleTransform(Math.Min(1, Height / 45), Math.Min(1, Height / 45));
             _lastWidth = Width / Math.Min(1, Height / 45);
             Rebuild();
-            if (!IsVisible) Show();
         }
+        if (_ticks % 2 == 0 || moved || shown) SyncTasks(Native.GetForegroundWindow());
+        if (_ticks % 4 == 0 || shown || App.Prefs.Seconds) UpdateClock();
+        if (_ticks % 12 == 0 || shown) UpdateStatus();
+        if (shown) { Show(); Settling(); }
         // Explorer can raise Shell_TrayWnd again after the Start menu or Win+D.
-        if (changed || (_ticks % 4 == 0 && App.Popup == null && _preview == null && !ContextMenu.IsOpen))
-            Native.SetWindowPos(Native.Handle(this), -1, rect.Left, rect.Top, rect.Width, rect.Height, 0x10 | 0x4000);
-        if (_ticks % 2 == 0 || changed) SyncTasks(fg);
-        if (_ticks % 4 == 0 || changed) UpdateClock();
-        if (_ticks % 12 == 0 || changed) UpdateStatus();
+        Raise(tray, moved || shown);
     }
     private void UpdateStatus()
     {
@@ -234,7 +269,7 @@ internal sealed class Taskbar : Window
         _search.Width = _small ? 37 : 158;
         _fixed.Children.Clear();
         _fixed.Children.Add(_files);
-        var pins = Library.Apps.Where(a => App.Prefs.Pins.Contains(a.Target)).Take(5).ToList();
+        var pins = App.Prefs.Pins.SelectMany(p => Library.Apps.Where(a => a.Target == p)).Take(5).ToList();
         if (pins.Count == 0) pins = Library.Favorites().Where(e => e.Type == Kind.App).Take(2).ToList();
         foreach (var app in pins.Take(Math.Clamp((int)((_lastWidth - 750) / Slot), 0, 5)))
         {
@@ -314,10 +349,10 @@ internal sealed class Taskbar : Window
         light.VerticalAlignment = VerticalAlignment.Bottom;
         var body = new Grid { Children = { fallback, icon } };
         var button = DockButton(body, "", () => { ClosePreview(); App.Dismiss(); Native.Switch(hwnd); });
-        button.Content = null;
+        button.Content = null; // Detach the icon from the button before it moves into the grid.
         button.Content = new Grid { Height = 37, Children = { body.Space(0, 0, 0, 2), light } };
         button.ContextMenu = Menu(Cmd("\uE737", "Buka / minimalkan", () => Native.Switch(hwnd)), Cmd("\uE711", "Tutup jendela", () => Native.PostMessageW(hwnd, 0x10, 0, 0)));
-        var item = new TaskItem(hwnd, pid, button, fallback, icon, light);
+        var item = new TaskItem(hwnd, pid, button, fallback, icon, light) { Order = _created++ };
         button.MouseEnter += (_, _) => { ClosePreview(); _pending = item; _previewDelay.Start(); };
         button.MouseLeave += (_, _) => { _previewDelay.Stop(); _ = DelayedClose(item); };
         button.ContextMenuOpening += (_, _) => ClosePreview();
@@ -326,35 +361,43 @@ internal sealed class Taskbar : Window
     }
     private static async void LoadIcon(TaskItem task)
     {
-        BitmapSource? src = task.Pid == Environment.ProcessId ? Asset("mark.png") : await Task.Run(() => Shell.WindowIcon(task.Hwnd));
+        BitmapSource? src = task.Pid == Environment.ProcessId ? Asset("mark.png") : null;
+        // Many programs set their icon only after the window appears.
+        for (int i = 0; src == null && i < 4; i++)
+        {
+            if (i > 0) await Task.Delay(i * 900);
+            src = await Task.Run(() => Shell.WindowIcon(task.Hwnd));
+        }
         if (src == null) return;
         task.Image.Source = src;
         task.Fallback.Visibility = Visibility.Collapsed;
     }
+    // Dictionary slots are reused after a window closes, so its own order would shuffle the icons.
+    private IEnumerable<TaskItem> Ordered => _tasks.Values.OrderBy(t => t.Order);
     private void LayoutTasks()
     {
         bool overflow = _tasks.Count > _capacity;
         int visible = overflow ? _capacity - 1 : _capacity;
         _running.Children.Clear();
-        foreach (var item in _tasks.Values.Take(visible)) _running.Children.Add(item.Button);
+        foreach (var item in Ordered.Take(visible)) _running.Children.Add(item.Button);
         _more.Visibility = overflow ? Visibility.Visible : Visibility.Collapsed;
         if (_fixed.Children.Count > 0) _fixed.Children[^1].Visibility = _tasks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
     internal UIElement TaskList()
     {
         var stack = V();
-        foreach (var item in _tasks.Values.OrderByDescending(t => t.Active))
+        foreach (var item in Ordered.OrderByDescending(t => t.Active))
         {
             UIElement icon = item.Image.Source is { } src ? Pic(src, 26) : Glyph("\uE737", 20, "Accent");
             stack.Children.Add(RowButton(icon, item.Title, Native.IsIconic(item.Hwnd) ? "Diminimalkan" : "Terbuka",
-                () => { App.Dismiss(); if (Native.GetForegroundWindow() != item.Hwnd) Native.Switch(item.Hwnd); }, Glyph("\uE76C", 13, "Sub")));
+                () => { App.Dismiss(); Native.Activate(item.Hwnd); }, Glyph("\uE76C", 13, "Sub")));
         }
         if (stack.Children.Count == 0) stack.Children.Add(Txt("Tidak ada jendela terbuka", 14, "Sub").Center());
         return Scroll(stack);
     }
     private void More()
     {
-        var list = Menu(_tasks.Values.Select(t => Cmd(t.Active ? "\uE73E" : "\uE737", t.Title, () => Native.Switch(t.Hwnd))).ToArray());
+        var list = Menu(Ordered.Select(t => Cmd(t.Active ? "\uE73E" : "\uE737", t.Title, () => Native.Activate(t.Hwnd))).ToArray());
         Pop(list, _more);
     }
     private void OpenPreview()
@@ -399,7 +442,7 @@ internal sealed class TaskPreview : Window
         Width = 267; Height = 185;
         Background = Ink("Panel");
         var head = Cols("* 30", Txt(title, 12, "Ink", true), Tool("\uE711", "Tutup jendela", () => { close(); Native.PostMessageW(source, 0x10, 0, 0); }, 28, 12));
-        var go = Btn(Glyph("\uE737", 26, "Sub"), "", () => { close(); Native.Switch(source); });
+        var go = Btn(Glyph("\uE737", 26, "Sub"), "", () => { close(); Native.Activate(source); });
         Content = Rows("30 *", head, go).Space(10, 4, 9, 9);
         SourceInitialized += (_, _) =>
         {

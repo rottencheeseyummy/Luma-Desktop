@@ -60,14 +60,31 @@ internal static class Library
     public static Entry[] Apps { get; private set; } = [];
     public static Entry[] Recent { get; private set; } = [];
     public static event Action? Changed;
+    private static bool _loading;
+    private static long _loadedAt = -1;
+    // Luma can run for weeks, so new programs and recent files must appear without a restart.
+    public static async void Refresh()
+    {
+        if (!App.Testing && !_loading && _loadedAt >= 0 && Environment.TickCount64 - _loadedAt > 30000) await Load();
+    }
     public static async Task Load()
     {
-        try { Apps = await Shell.Sta(Installed); }
-        catch (Exception ex) when (ex is COMException or InvalidCastException or Microsoft.CSharp.RuntimeBinder.RuntimeBinderException)
-        { App.Log(ex); Apps = await Task.Run(Shortcuts); }
-        if (Apps.Length == 0) Apps = await Task.Run(Shortcuts);
-        Recent = App.Testing ? [] : await Task.Run(RecentFiles);
-        Changed?.Invoke();
+        if (_loading) return;
+        _loading = true;
+        try
+        {
+            Entry[] apps = [];
+            try { apps = await Shell.Sta(Installed); }
+            catch (Exception ex) when (ex is COMException or InvalidCastException or Microsoft.CSharp.RuntimeBinder.RuntimeBinderException) { App.Log(ex); }
+            if (apps.Length == 0) apps = Apps.Length > 0 ? Apps : await Task.Run(Shortcuts);
+            Entry[] recent = App.Testing ? [] : await Task.Run(RecentFiles);
+            bool changed = _loadedAt < 0 || !apps.SequenceEqual(Apps) || !recent.SequenceEqual(Recent);
+            Apps = apps;
+            Recent = recent;
+            _loadedAt = Environment.TickCount64;
+            if (changed) Changed?.Invoke();
+        }
+        finally { _loading = false; }
     }
     private static Entry[] Installed()
     {

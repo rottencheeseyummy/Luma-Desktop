@@ -39,7 +39,7 @@ internal sealed partial class Flyout : Window
         var inner = Rows("53 * a", header.Space(21, 2, 13), _body.Space(20, 0, 20, Wide ? 12 : 17), _footer);
         var surface = Surface(inner).Space(15, 13, 15, 17);
         Content = surface;
-        _timer = Every(1000, Tick);
+        _timer = Every(250, Tick); // A 1-second timer drifts and skips seconds.
         Library.Changed += LoadedApps;
         Loaded += (_, _) => { Arrive(surface, 22, 315); _box?.Focus(); };
         Deactivated += (_, _) => Dispatcher.InvokeAsync(() => { if (!IsActive && !_isClosed && IsVisible) Close(); });
@@ -79,6 +79,8 @@ internal sealed partial class Flyout : Window
         if (_isClosed) return;
         _search?.Cancel();
         _clock = null; _box = null; _results = null;
+        // Settings rebuilds itself after a switch. Stay at the same place instead of jumping to the top.
+        double offset = page == Page.Settings && CurrentPage == page && _body.Child is ScrollViewer old ? old.VerticalOffset : 0;
         var work = SystemParameters.WorkArea;
         double height = page switch { Page.Calendar => 509, Page.Quick => 478, Page.Tray => 453, Page.Settings => 754, _ => 733 };
         Width = Math.Min(work.Width, Wide ? 608 : 402);
@@ -101,9 +103,10 @@ internal sealed partial class Flyout : Window
             _ => SearchView(page)
         };
         Tick();
+        if (offset > 0) ((ScrollViewer)_body.Child).ScrollToVerticalOffset(offset);
         if (IsLoaded)
         {
-            Arrive(_body.Child, 9);
+            if (offset == 0) Arrive(_body.Child, 9);
             _box?.Focus();
         }
     }
@@ -123,7 +126,8 @@ internal sealed partial class Flyout : Window
             _results.ScrollIntoView(_results.SelectedItem);
             e.Handled = true;
         }
-        if (e.Key == Key.Enter && _results.SelectedIndex >= 0 && _results.SelectedIndex < _entries.Count)
+        // Enter on a focused button belongs to that button, not to the first search result.
+        if (e.Key == Key.Enter && Keyboard.FocusedElement is not Button && _results.SelectedIndex >= 0 && _results.SelectedIndex < _entries.Count)
         {
             e.Handled = true;
             _entries[_results.SelectedIndex].Open();
@@ -173,7 +177,7 @@ internal sealed partial class Flyout : Window
             b.HorizontalContentAlignment = HorizontalAlignment.Stretch;
             b.MouseEnter += (_, _) => ScaleTo(graphic, 1.15, 160);
             b.MouseLeave += (_, _) => ScaleTo(graphic, 1, 180);
-            if (entry.Type == Kind.App) b.ContextMenu = Menu(Taskbar.PinCommand(entry));
+            if (entry.Type == Kind.App) LiveMenu(b, () => [Taskbar.PinCommand(entry)]);
             apps.Children.Add(b);
         }
         var folders = new UniformGrid { Columns = 4, Rows = 1 };
@@ -244,7 +248,7 @@ internal sealed partial class Flyout : Window
     {
         var row = RowButton(entry.Image(30), entry.Name, entry.Info, entry.Open, Glyph("\uE76C", 12, "Sub"));
         row.ToolTip = entry.Name;
-        if (entry.Type == Kind.App) row.ContextMenu = Menu(Taskbar.PinCommand(entry));
+        if (entry.Type == Kind.App) LiveMenu(row, () => [Taskbar.PinCommand(entry)]);
         if (entry.Type is Kind.Folder or Kind.File) row.ContextMenu = Menu(Cmd("\uE8B7", "Buka lokasi di Luma Files", () => App.Files(Path.GetDirectoryName(entry.Target) ?? entry.Target)));
         _results!.Items.Add(row);
     }

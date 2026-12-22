@@ -81,7 +81,7 @@ internal static class FileOperations
             op.Sources = Marshal.StringToHGlobalUni(string.Join('\0', sources) + "\0");
             if (target != null) op.Target = Marshal.StringToHGlobalUni(target + "\0");
             int code = SHFileOperationW(ref op);
-            if (op.Aborted) return false;
+            if (op.Aborted || code is 0x75 or 1223) return false; // Cancelled by the user.
             if (code != 0) throw new IOException($"Operasi file Windows gagal (0x{code:X}).");
             return true;
         }

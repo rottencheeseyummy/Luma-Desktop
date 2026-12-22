@@ -187,6 +187,7 @@ public partial class App : Application
     }
     internal static void Show(Page page)
     {
+        Library.Refresh();
         if (Popup != null && Popup.Wide == Flyout.IsWide(page)) { Popup.Navigate(page); Popup.Activate(); return; }
         Dismiss();
         var fly = new Flyout(page);
@@ -223,6 +224,8 @@ public partial class App : Application
         UpdateShortcuts();
         if (paused) Dismiss();
         if (WindowsEffects.Enabled) WindowsEffects.Set(true);
+        // The open panel would otherwise keep its "Lanjutkan" button and pause again.
+        if (Popup?.CurrentPage == Page.Settings) Popup.Navigate(Page.Settings);
         if (Testing && Bar == null) return;
         Bar.Refresh();
         Scene.Update();
